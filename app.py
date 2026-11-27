@@ -9,21 +9,21 @@ load_dotenv()
 from collections import Counter
 from typing import Annotated, TypedDict
 
-from flask import Flask, render_template, request, jsonify, Response, session, stream_with_context, url_for
+from functools import wraps
+from flask import Flask, render_template, request, jsonify, Response, session, stream_with_context, url_for, abort
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
-import ssl
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 import io
 import base64
 import hashlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import time as _time
 from datetime import datetime
 import matplotlib
 matplotlib.use("Agg")  # headless — this runs inside a Flask server process, no display
-import matplotlib.pyplot as plt
 from knowledge_graph import *
 from pdf_export import build_chat_pdf
 
@@ -34,6 +34,73 @@ except ModuleNotFoundError:
     from langgraph.checkpoint.memory import MemorySaver as SqliteSaver
 
 app = Flask(__name__)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+# ── DEPLOYMENT FLAGS ──────────────────────────────────────────────────────────
+# One codebase, two deployments. Each instance is configured purely through
+# environment variables (see deploy/*.env.example).
+#
+#   ENABLE_VISUALIZATION  true  -> full VAC: chart pipeline + /graph explorer
+#                         false -> chat-only: Claude + SZTAKI LOD chat, export
+#   APP_PREFIX            URL path prefix, e.g. /vac or /novac ("" = site root)
+#   SESSION_COOKIE_NAME   must differ per instance (cookies are shared per host)
+#   MEMORY_DB             must differ per instance (separate conversation stores)
+#   SECRET_KEY_FILE       must differ per instance if FLASK_SECRET_KEY is unset
+#   DELETE_ON_RESET       false -> "New conversation" keeps the stored thread
+DEBUG_SPARQL         = _env_bool("DEBUG_SPARQL", False)   # print every query + raw response
+ENABLE_VISUALIZATION = _env_bool("ENABLE_VISUALIZATION", True)
+DELETE_ON_RESET      = _env_bool("DELETE_ON_RESET", True)
+APP_PREFIX           = ("/" + os.environ.get("APP_PREFIX", "").strip("/")) if os.environ.get("APP_PREFIX", "").strip("/") else ""
+
+
+class _PrefixMiddleware:
+    """
+    Serve the app under APP_PREFIX. Works whether the reverse proxy strips the
+    prefix before forwarding (proxy_pass http://host:port/;) or passes it
+    through unchanged. Sets SCRIPT_NAME so url_for(), redirects and
+    request.script_root are all prefixed correctly.
+    """
+    def __init__(self, wsgi, prefix: str):
+        self.wsgi, self.prefix = wsgi, prefix
+
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        if path == self.prefix or path.startswith(self.prefix + "/"):
+            path = path[len(self.prefix):] or "/"
+        environ["PATH_INFO"] = path
+        environ["SCRIPT_NAME"] = self.prefix
+        return self.wsgi(environ, start_response)
+
+
+if APP_PREFIX:
+    app.wsgi_app = _PrefixMiddleware(app.wsgi_app, APP_PREFIX)
+
+# Two instances on one host share cookies per domain, so give each its own
+# cookie name and scope it to its own path prefix.
+app.config["SESSION_COOKIE_NAME"] = os.environ.get("SESSION_COOKIE_NAME", "session")
+app.config["SESSION_COOKIE_PATH"] = APP_PREFIX or "/"
+
+
+@app.context_processor
+def inject_flags():
+    return {"viz_enabled": ENABLE_VISUALIZATION}
+
+
+def viz_only(view):
+    """Routes that only exist in the full VAC. 404 in chat-only mode."""
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        if not ENABLE_VISUALIZATION:
+            abort(404)
+        return view(*args, **kwargs)
+    return wrapper
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
 FUSEKI_ENDPOINT = os.environ.get("FUSEKI_ENDPOINT", "https://lod.sztaki.hu/sparql")
@@ -371,27 +438,37 @@ OUTPUT RULES:
     return SPARQL_PREFIXES + "\n\n" + body
 
 
+_last_error = threading.local()   # endpoint's own error text, for the retry hint only
+
+
+def _dbg(*args):
+    if DEBUG_SPARQL:
+        print(*args)
+
+
 def execute_sparql(sparql: str) -> list | str:
     ok, err = validate_sparql(sparql)
     if not ok:
         print(f"[SPARQL VALIDATION ERROR] {err}")
         return f"VALIDATION_ERROR: {err}"
     try:
-        print(f"[SPARQL QUERY]\n{sparql}\n")
+        _last_error.msg = ""
+        _dbg(f"[SPARQL QUERY]\n{sparql}\n")
         resp = requests.get(
             FUSEKI_ENDPOINT,
             params={"query": sparql},
             headers={"Accept": "application/sparql-results+json"},
             timeout=FUSEKI_TIMEOUT,
-            verify=False,
         )
-        print(f"[HTTP STATUS] {resp.status_code}")
-        print(f"[RAW RESPONSE] {resp.text[:1000]}")  # first 1000 chars
+        _dbg(f"[HTTP STATUS] {resp.status_code}")
+        _dbg(f"[RAW RESPONSE] {resp.text[:1000]}")  # first 1000 chars
 
         if resp.status_code != 200:
+            _last_error.msg = resp.text[:300]
+            print(f"[SPARQL] HTTP {resp.status_code}: {resp.text[:200]!r}")
             return f"DATABASE_ERROR: HTTP {resp.status_code}"
         bindings = resp.json().get("results", {}).get("bindings", [])
-        print(f"[BINDINGS COUNT] {len(bindings)}")
+        _dbg(f"[BINDINGS COUNT] {len(bindings)}")
         if not bindings:
             return "DATABASE_EMPTY"
         # SAFETY_ROW_CAP guards against a pathological response (e.g. a generated
@@ -624,6 +701,7 @@ def _best_label_column(data: list, keys: list, exclude: str) -> str:
 def _render_matplotlib_chart(labels: list, values: list, chart_type: str, title: str,
                               x_label: str | None = None, y_label: str | None = None) -> str:
     """Render the chart with Matplotlib and return it as a base64 PNG data URI."""
+    import matplotlib.pyplot as plt  # lazy: not loaded at all in chat-only mode
     fig, ax = plt.subplots(figsize=(7.5, 4.5), dpi=130)
 
     if chart_type == "pie":
@@ -894,21 +972,76 @@ def kg_query_node(state: ResearchState) -> ResearchState:
     # try is often just a too-narrow query (wrong property, wrong wording),
     # not genuine absence of data. Ask once for a broader approach before
     # reporting nothing found.
-    if results == "DATABASE_EMPTY":
-        retry_sparql = generate_sparql(
-            last_human, entity_context,
-            retry_hint=("Your previous query returned zero results. Try a genuinely "
-                        "different approach this time: search a different property, "
-                        "drop an overly-specific filter, or broaden the keyword match. "
-                        f"Previous query was: {sparql}")
-        )
+    rejected = isinstance(results, str) and results.startswith(("DATABASE_ERROR", "VALIDATION_ERROR"))
+    if results == "DATABASE_EMPTY" or rejected:
+        if rejected:
+            err = getattr(_last_error, "msg", "") or results
+            sr319 = (" SR319 means a text column (a name or title) was carried through "
+                     "GROUP BY / ORDER BY: group by the entity URI ONLY and do not select "
+                     "names in that query — the application adds names afterwards."
+                     if "SR319" in err else "")
+            hint = ("Your previous query was REJECTED by the endpoint (" + err + "). "
+                    "Rewrite the query without the construct the error points at. RAND() and "
+                    "VALUES are known NOT to work on this endpoint; follow the supported-feature "
+                    "notes in the schema." + sr319 + f" Previous query was: {sparql}")
+        else:
+            hint = ("Your previous query returned zero results. Try a genuinely "
+                    "different approach this time: search a different property, "
+                    "drop an overly-specific filter, or broaden the keyword match. "
+                    f"Previous query was: {sparql}")
+        retry_sparql = generate_sparql(last_human, entity_context, retry_hint=hint)
         retry_results = execute_sparql(retry_sparql)
         if isinstance(retry_results, list):
-            return {"sparql_query": retry_sparql, "raw_results": retry_results}
+            return {"sparql_query": retry_sparql, "raw_results": _enrich_labels(retry_results)}
         # retry also came back empty/failed — keep the original attempt, it's
         # no worse and avoids masking a genuinely-empty result with a second error
 
-    return {"sparql_query": sparql, "raw_results": results}
+    return {"sparql_query": sparql, "raw_results": _enrich_labels(results)}
+
+def _enrich_labels(rows):
+    """
+    Ranked/aggregate queries return bare URIs (the endpoint cannot carry a name
+    string through GROUP BY — Virtuoso SR319). Look the names up separately for
+    the few URIs returned and add them as <column>Name, so the answer can say
+    who the author is instead of "Author 313653". Never raises; on any problem
+    the original rows are returned unchanged.
+    """
+    try:
+        if not isinstance(rows, list) or not rows or len(rows) > 25:
+            return rows
+        keys = list(rows[0].keys())
+        if any(("name" in k.lower() or "label" in k.lower()) for k in keys):
+            return rows                       # the query already returned names
+        uri_cols = [k for k in keys
+                    if all(str(r.get(k, "")).startswith("http://lod.sztaki.hu/data/")
+                           and "/item/" not in str(r.get(k, "")) for r in rows)]
+        if not uri_cols:
+            return rows
+        uris = sorted({r[k] for r in rows for k in uri_cols})
+        if len(uris) > 25:
+            return rows
+        rank = {"name": 0, "label": 1, "title": 2, "alternative": 3}
+        best = {}
+        for r in _graph_props(uris, _NAME_KEYS):
+            k = rank.get(r["p"]["value"].rsplit("/", 1)[-1].rsplit("#", 1)[-1], 9)
+            if r["o"]["type"] != "uri":
+                u = r["s"]["value"]
+                if u not in best or k < best[u][0]:
+                    best[u] = (k, r["o"]["value"])
+        if not best:
+            return rows
+        out = []
+        for r in rows:
+            r = dict(r)
+            for k in uri_cols:
+                if r[k] in best:
+                    r[k + "Name"] = best[r[k]][1]
+            out.append(r)
+        return out
+    except Exception as e:
+        print(f"[labels] enrichment skipped: {e}")
+        return rows
+
 
 # ── Node: visualize ───────────────────────
 def visualize_node(state: ResearchState) -> ResearchState:
@@ -951,14 +1084,22 @@ def summarize_node(state: ResearchState) -> ResearchState:
         ]
         context = json.dumps(clean, ensure_ascii=False, indent=2)
         if total_rows > SUMMARY_ROW_CAP:
+            chart_note = (" the full set is reflected in the chart above, if one was generated."
+                          if ENABLE_VISUALIZATION else "")
             context += (
-                f"\n\n(Showing {SUMMARY_ROW_CAP} of {total_rows} total matching rows — "
-                "the full set is reflected in the chart above, if one was generated. "
+                f"\n\n(Showing {SUMMARY_ROW_CAP} of {total_rows} total matching rows —"
+                f"{chart_note} "
                 "Mention the total count in your answer rather than listing every row.)"
             )
 
     viz = state.get("viz")
-    chart_instruction = (
+    if not ENABLE_VISUALIZATION:
+        chart_instruction = (
+            "This assistant does not produce charts or visualisations. Do NOT "
+            "mention, offer or describe charts — answer with the facts in plain prose."
+        )
+    else:
+      chart_instruction = (
         "A chart has already been generated from this data and will be shown "
         "directly below your answer as an actual image. Do NOT describe, draw, "
         "or narrate the chart yourself — no ASCII/markdown tables standing in "
@@ -969,7 +1110,7 @@ def summarize_node(state: ResearchState) -> ResearchState:
         "No chart was generated for this answer. Do NOT claim you made one, "
         "describe what a chart 'would' look like, or apologize for a missing "
         "chart — just answer with the facts in plain prose."
-    )
+      )
 
     prompt = f"""You are a helpful assistant for the SZTAKI LOD Hungarian cultural heritage database.
 This assistant ONLY answers questions using this knowledge graph — it does not do
@@ -1002,7 +1143,7 @@ Write a clear, concise answer in plain English.
     response.additional_kwargs = {
         **(response.additional_kwargs or {}),
         "sparql_query": state.get("sparql_query"),
-        "viz": state.get("viz"),
+        "viz": state.get("viz") if ENABLE_VISUALIZATION else None,
     }
     return {"messages": [response]}
 
@@ -1012,13 +1153,18 @@ def build_graph(checkpointer):
 
     # Add nodes
     g.add_node("kg_query",    kg_query_node)
-    g.add_node("visualize",   visualize_node)
     g.add_node("summarize",   summarize_node)
-
-    # Linear pipeline — every message: query → visualize → summarize → END
     g.add_edge(START,         "kg_query")
-    g.add_edge("kg_query",    "visualize")
-    g.add_edge("visualize",   "summarize")
+
+    if ENABLE_VISUALIZATION:
+        # Full VAC: query → visualize → summarize → END
+        g.add_node("visualize", visualize_node)
+        g.add_edge("kg_query",  "visualize")
+        g.add_edge("visualize", "summarize")
+    else:
+        # Chat-only: query → summarize → END (no chart planning, no extra LLM call)
+        g.add_edge("kg_query",  "summarize")
+
     g.add_edge("summarize",   END)
 
     return g.compile(checkpointer=checkpointer)
@@ -1085,7 +1231,7 @@ def chat_stream():
             yield sse("done", {
                 "response":    last_ai,
                 "sparql_query": state_vals.get("sparql_query"),
-                "viz":          state_vals.get("viz"),
+                "viz":          state_vals.get("viz") if ENABLE_VISUALIZATION else None,
             })
 
         except Exception as e:
@@ -1120,7 +1266,7 @@ def chat():
         return jsonify({
             "response":     last_ai,
             "sparql_query": state_vals.get("sparql_query"),
-            "viz":          state_vals.get("viz"),
+            "viz":          state_vals.get("viz") if ENABLE_VISUALIZATION else None,
         })
     except Exception as e:
         return jsonify({"response": str(e)}), 500
@@ -1167,7 +1313,7 @@ def _load_history_messages() -> list:
                 "role": "assistant",
                 "content": m.content,
                 "sparql_query": kwargs.get("sparql_query"),
-                "viz": kwargs.get("viz"),
+                "viz": kwargs.get("viz") if ENABLE_VISUALIZATION else None,
             })
 
     return out
@@ -1197,7 +1343,7 @@ def export_pdf():
 def reset():
     old = session.get("thread_id")
     session["thread_id"] = str(uuid.uuid4())
-    if old:
+    if old and DELETE_ON_RESET:
         try:
             _sqlite_conn.execute("DELETE FROM checkpoints WHERE thread_id=?", (old,))
             _sqlite_conn.commit()
@@ -1207,203 +1353,280 @@ def reset():
 
 
 @app.route("/graph")
+@viz_only
 def graph():
     return render_template("graph.html")
 
 
-GRAPH_DATA_LIMIT = 10000  # per-request triple cap — see docstring below
+# ── Graph explorer data ───────────────────────────────────────────────────────
+# The explorer is meant to show what the archive's information LOOKS LIKE as a
+# graph, not to dump a slice of triples. So instead of "the first N triples"
+# (which was almost all rdf:type links into dbo:Work — one giant hub, two
+# categories), we build a small, connected, representative sample:
+#
+#   1. seed works of each content type (sound / text / image / film)
+#   2. their properties, creators, series and subjects
+#   3. a few more works by the same creators and in the same series, so the
+#      clusters actually connect to each other
+#
+# Node colour = category (work / sound / person / series / subject). Generic
+# links (rdf:type, language, publisher) are shown as properties, NOT edges —
+# they would turn into huge hubs that all the other nodes hang off.
+# The sample is the same for every visitor, so it is built once and cached.
+GRAPH_SEEDS = [  # (dcmitype URI, how many seed works)
+    ("http://purl.org/dc/dcmitype/Sound",       8),
+    ("http://purl.org/dc/dcmitype/Text",        8),
+    ("http://purl.org/dc/dcmitype/Image",       8),
+    ("http://purl.org/dc/dcmitype/MovingImage", 6),
+]
+GRAPH_MAX_SIBLINGS = 60
+GRAPH_CACHE_TTL    = int(os.environ.get("GRAPH_CACHE_TTL", "3600"))
+_graph_cache = {"at": 0.0, "payload": None}
+_graph_lock  = threading.Lock()
+GRAPH_CACHE_FILE = os.environ.get("GRAPH_CACHE_FILE", "graph_sample_cache.json")
 
-@app.route("/graph/data")
-def graph_data():
-    """
-    Fetch a bounded SAMPLE of nodes and edges from the SZTAKI graph for the
-    explorer view.
 
-    NOT "all" data: the graph holds ~807K works, ~38K people, and 2.7M+
-    rdf:type triples alone (see ENDPOINT_FACTS) — far more than any browser
-    can usefully render. This endpoint caps at GRAPH_DATA_LIMIT triples and
-    reports whether that cap was hit via the "truncated" field in the
-    response, so the frontend/user can show a "partial view" notice instead
-    of silently implying this is the whole graph.
-    """
-    query = SPARQL_PREFIXES + f"""
-    SELECT DISTINCT ?s ?p ?o
-    WHERE {{
-      GRAPH <{NDA_GRAPH}> {{
-        # Fetch triples where the subject is a work or person
-        {{
-          ?s a dbo:Work .
-          ?s ?p ?o .
-        }} UNION {{
-          ?s a foaf:Person .
-          ?s ?p ?o .
-        }} UNION {{
-          # Fetch triples where the object is a work or person
-          ?s ?p ?work .
-          ?work a dbo:Work .
-        }} UNION {{
-          ?s ?p ?person .
-          ?person a foaf:Person .
-        }}
-      }}
-    }}
-    LIMIT {GRAPH_DATA_LIMIT}
-    """
+def _load_graph_cache():
+    try:
+        with open(GRAPH_CACHE_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved.get("payload", {}).get("nodes"):
+            _graph_cache.update(at=saved["at"], payload=saved["payload"])
+    except Exception:
+        pass
 
-    # Dedicated (?s, ?type) query, run separately from the general triple
-    # query above. Previously, node type came only from whichever rdf:type
-    # triples happened to survive the general query's shared 10000-row
-    # budget — a node whose OTHER properties filled that budget first could
-    # end up permanently mis-typed as "other" even though its type triple
-    # exists in the graph. Asking for (?s, ?type) pairs on their own spends
-    # the same size budget entirely on type correctness instead of competing
-    # with every other property, so far more nodes get typed correctly.
-    types_query = SPARQL_PREFIXES + f"""
-    SELECT DISTINCT ?s ?type
-    WHERE {{
-      GRAPH <{NDA_GRAPH}> {{
-        {{ ?s a dbo:Work . ?s a ?type . }}
-        UNION
-        {{ ?s a foaf:Person . ?s a ?type . }}
-      }}
-    }}
-    LIMIT {GRAPH_DATA_LIMIT}
-    """
 
-    def sparql_query(q):
-        try:
-            r = requests.get(
-                FUSEKI_ENDPOINT,
-                params={"query": q},
-                headers={"Accept": "application/sparql-results+json"},
-                timeout=FUSEKI_TIMEOUT,
-                verify=False,
-            )
-            if r.status_code == 200:
-                return r.json().get("results", {}).get("bindings", [])
-        except Exception as e:
-            print(f"SPARQL query failed: {e}")  # Debugging
-            pass
+def _save_graph_cache():
+    try:
+        tmp = GRAPH_CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"at": _graph_cache["at"], "payload": _graph_cache["payload"]}, f)
+        os.replace(tmp, GRAPH_CACHE_FILE)
+    except Exception as e:
+        print(f"[graph] could not write cache file: {e}")
+
+
+_load_graph_cache()
+
+_CONTENT_TYPE_LABELS = {"Sound": "Sound", "Text": "Text", "Image": "Image", "MovingImage": "Film"}
+_WORK_KEYS = {"title", "creator", "subject", "isPartOf", "date", "publisher",
+              "type", "language", "description"}
+_NAME_KEYS = {"name", "label", "title", "alternative"}
+
+
+def _graph_sparql(q):
+    try:
+        r = requests.get(
+            FUSEKI_ENDPOINT,
+            params={"query": q},
+            headers={"Accept": "application/sparql-results+json"},
+            timeout=FUSEKI_TIMEOUT,
+        )
+        if r.status_code == 200:
+            return r.json().get("results", {}).get("bindings", [])
+        print(f"[graph] SPARQL HTTP {r.status_code}: {r.text[:300]!r}")
+    except Exception as e:
+        print(f"[graph] SPARQL query failed: {e}")
+    return []
+
+
+def _uris(items):
+    return " ".join(f"<{u}>" for u in items)
+
+
+def _graph_seed_works():
+    """seed URI -> dcmitype URI, a few per content type, preferring works that are in a series."""
+    def pick(task):
+        type_uri, want, with_series = task
+        series = "?w dcterms:isPartOf ?series ." if with_series else ""
+        rows = _graph_sparql(SPARQL_PREFIXES + f"""
+SELECT DISTINCT ?w WHERE {{
+  GRAPH <{NDA_GRAPH}> {{
+    ?w a dbo:Work ; dcterms:type <{type_uri}> ; dcterms:creator ?c ; dcterms:title ?t .
+    {series}
+  }}
+}} LIMIT {want}""")
+        return [r["w"]["value"] for r in rows]
+
+    seeds = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        strict = list(pool.map(pick, [(t, n, True) for t, n in GRAPH_SEEDS]))
+        for (t, n), found in zip(GRAPH_SEEDS, strict):
+            for w in found[:n]:
+                seeds[w] = t
+        # types with too few series-members: top up without the series requirement
+        short = [(t, n) for (t, n), found in zip(GRAPH_SEEDS, strict) if len(found) < n]
+        for (t, n), found in zip(short, pool.map(pick, [(t, n, False) for t, n in short])):
+            have = sum(1 for v in seeds.values() if v == t)
+            for w in found:
+                if have >= n:
+                    break
+                if w not in seeds:
+                    seeds[w] = t; have += 1
+    return seeds
+
+
+def _graph_props(subjects, keep, per_subject_limit=200):
+    """
+    Triples (s, p, o) for each subject, keeping only predicates whose local name
+    is in `keep`. One plain query per subject, run in parallel: the endpoint
+    answers HTTP 400 to VALUES blocks, and `<s> ?p ?o` is the cheapest lookup
+    there is.
+    """
+    def one(subject):
+        found = _graph_sparql(SPARQL_PREFIXES + f"""
+SELECT DISTINCT ?p ?o WHERE {{ GRAPH <{NDA_GRAPH}> {{ <{subject}> ?p ?o . }} }} LIMIT {per_subject_limit}""")
+        return [{"s": {"value": subject, "type": "uri"}, "p": r["p"], "o": r["o"]}
+                for r in found
+                if "rdf-syntax-ns#" not in r["p"]["value"]
+                and r["p"]["value"].rsplit("/", 1)[-1].rsplit("#", 1)[-1] in keep]
+    subjects = list(subjects)
+    if not subjects:
         return []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return [row for part in pool.map(one, subjects) for row in part]
 
-    bindings   = sparql_query(query)
-    type_rows  = sparql_query(types_query)
-    print(f"Fetched {len(bindings)} triples and {len(type_rows)} type pairs from SPARQL endpoint.")  # Debugging
-    truncated = len(bindings) >= GRAPH_DATA_LIMIT or len(type_rows) >= GRAPH_DATA_LIMIT
 
-    TYPE_MAPPINGS = {
-        "http://dbpedia.org/ontology/Work": "work",
-        "http://schema.org/CreativeWork": "work",
-        "http://schema.org/Thing": "work",
-        "http://xmlns.com/foaf/0.1/Person": "person",
-        "http://dbpedia.org/ontology/Person": "person",
-        "http://schema.org/Person": "person",
-        "http://purl.org/dc/dcmitype/Sound": "sound",
-        "http://purl.org/dc/dcmitype/Text": "other",
-        "http://purl.org/dc/dcmitype/Image": "other",
-        "http://purl.org/dc/dcmitype/MovingImage": "other",
-        "http://www.w3.org/2004/02/skos/core#Concept": "concept",
-    }
+def _graph_related_works(pairs, per_anchor):
+    """Works linked to each (predicate, anchor) pair — a few per anchor, all in parallel."""
+    def one(pair):
+        predicate, anchor = pair
+        return [r["w"]["value"] for r in _graph_sparql(SPARQL_PREFIXES + f"""
+SELECT DISTINCT ?w WHERE {{ GRAPH <{NDA_GRAPH}> {{
+  ?w {predicate} <{anchor}> ; dcterms:title ?t . }} }} LIMIT {per_anchor}""")]
+    if not pairs:
+        return []
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        return [w for part in pool.map(one, pairs) for w in part]
 
-    EDGE_LABELS = {
-        "creator": "created by",
-        "type": "has type",
-        "isPartOf": "part of",
-        "subject": "about",
-        "sameAs": "same as",
-    }
 
-    # Build the (?s -> mapped type) lookup from the dedicated types query,
-    # independent of whether each subject's rdf:type triple also happened to
-    # survive the general triple query's own row cap.
-    type_lookup = {}
-    for row in type_rows:
-        s = row["s"]["value"]
-        t = row["type"]["value"]
-        mapped = TYPE_MAPPINGS.get(t, "other")
-        # A subject can carry multiple co-types (e.g. dbo:Work + schema:Thing);
-        # keep the most specific mapped type rather than the last one seen.
-        if s not in type_lookup or type_lookup[s] == "other":
-            type_lookup[s] = mapped
+def _build_graph_sample():
+    t0 = _time.time()
+    seeds = _graph_seed_works()
+    if not seeds:
+        return None
+    rows = _graph_props(list(seeds), _WORK_KEYS)
 
-    nodes = {}
-    edges = []
+    def targets(rows, pred):
+        return {r["o"]["value"] for r in rows
+                if r["p"]["value"].endswith(pred) and r["o"]["type"] == "uri"}
 
-    def add_node(nid, ntype=None, label=None, props=None):
+    creators = targets(rows, "/creator")
+    series   = targets(rows, "/isPartOf")
+
+    # More works by the same creators / in the same series → connected clusters.
+    pairs = ([("dcterms:isPartOf", x) for x in sorted(series)[:15]] +
+             [("dcterms:creator",  x) for x in sorted(creators)[:20]])
+    siblings = set(_graph_related_works(pairs, 3)) - set(seeds)
+    siblings = set(sorted(siblings)[:GRAPH_MAX_SIBLINGS])
+    rows += _graph_props(sorted(siblings), _WORK_KEYS)
+
+    creators = targets(rows, "/creator")
+    series   = targets(rows, "/isPartOf")
+    name_rows = _graph_props(sorted(creators | series), _NAME_KEYS)
+
+    nodes, edges, seen_edges = {}, [], set()
+    work_ids = set(seeds) | siblings
+
+    def node(nid, ntype, label=None):
         if nid not in nodes:
-            nodes[nid] = {
-                "id": nid,
-                "type": ntype or type_lookup.get(nid, "other"),
-                "label": label or nid.split("/")[-1],
-                "props": props or {}
-            }
+            nodes[nid] = {"id": nid, "type": ntype,
+                          "label": label or nid.rstrip("/").split("/")[-1], "props": {}}
+        return nodes[nid]
 
-    def add_edge(s, p, t):
-        rel = p.split("/")[-1]
-        edges.append({
-            "s": s,
-            "rel": EDGE_LABELS.get(rel, rel),
-            "t": t
-        })
+    def edge(s, rel, t):
+        if (s, rel, t) not in seen_edges:
+            seen_edges.add((s, rel, t))
+            edges.append({"s": s, "rel": rel, "t": t})
 
-    for row in bindings:
-        s = row["s"]["value"]
-        p = row["p"]["value"]
-        o = row["o"]["value"]
+    for w in work_ids:
+        node(w, "work")
+    subjects_per_work = Counter()
+    creators_per_work = Counter()
 
-        # Add subject node (always)
-        add_node(s)
+    for r in rows:
+        s, p, o = r["s"]["value"], r["p"]["value"], r["o"]["value"]
+        if s not in work_ids:
+            continue
+        w, key, is_uri = nodes[s], p.rsplit("/", 1)[-1], r["o"]["type"] == "uri"
+        if key == "title" and not is_uri:
+            w["label"] = o
+        elif key == "creator" and is_uri:
+            if creators_per_work[s] < 3:
+                creators_per_work[s] += 1
+                node(o, "person"); edge(s, "created by", o)
+        elif key == "isPartOf" and is_uri:
+            node(o, "series", o.rstrip("/").split("/")[-1].replace("_", " ")); edge(s, "part of", o)
+        elif key == "subject" and not is_uri and o.strip():
+            if subjects_per_work[s] < 2:          # keep the picture readable
+                subjects_per_work[s] += 1
+                cid = "concept_" + hashlib.md5(o.strip().encode("utf-8")).hexdigest()[:12]
+                node(cid, "concept", o.strip()); edge(s, "about", cid)
+        elif key == "type":
+            if is_uri and o.startswith("http://purl.org/dc/dcmitype/"):
+                ct = o.rsplit("/", 1)[-1]
+                w["props"]["Content type"] = _CONTENT_TYPE_LABELS.get(ct, ct)
+                if ct == "Sound":
+                    w["type"] = "sound"
+            elif not is_uri:
+                w["props"]["Genre"] = o
+        elif key == "date" and not is_uri:
+            w["props"]["Date"] = o[:10]
+        elif key == "publisher" and not is_uri:
+            w["props"]["Publisher"] = o
+        elif key == "language":
+            w["props"]["Language"] = o.rsplit("/", 1)[-1]
+        elif key == "description" and not is_uri:
+            w["props"]["Description"] = (o[:197] + "…") if len(o) > 200 else o
 
-        # Handle literals (e.g., titles, names, dates)
-        if o.startswith('"'):
-            prop_name = p.split("/")[-1]
-            if "props" not in nodes[s]:
-                nodes[s]["props"] = {}
-            nodes[s]["props"][prop_name] = o.strip('"')
-            # Use title/name/label as the node label
-            if prop_name in ["title", "name", "label", "alternative"]:
-                nodes[s]["label"] = o.strip('"')
-            # Special case: dcterms:subject (treat as a concept node)
-            if p == "http://purl.org/dc/terms/subject":
-                subject_value = o.strip('"')
-                if subject_value:
-                    # Stable, collision-resistant id (Python's built-in hash()
-                    # is randomized per-process and not collision-resistant
-                    # over a 100k-bucket space — two different subject strings
-                    # could silently merge into the same concept node, and IDs
-                    # would also change on every process restart).
-                    digest = hashlib.md5(subject_value.encode("utf-8")).hexdigest()[:12]
-                    subject_id = f"concept_{digest}"
-                    add_node(subject_id, "concept", subject_value, {"scheme": "NDA Hungary"})
-                    add_edge(s, p, subject_id)
-        else:
-            # Add object node (if it's a URI) — type comes from type_lookup
-            # via add_node's default, then rdf:type triples below can still
-            # refine/confirm it from what's actually present in this batch.
-            add_node(o)
-            # Add edge
-            add_edge(s, p, o)
-            # Handle rdf:type
-            if p == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type":
-                mapped = TYPE_MAPPINGS.get(o, "other")
-                if mapped != "other" or nodes[s]["type"] == "other":
-                    nodes[s]["type"] = mapped
-            # Handle dcterms:isPartOf (series)
-            if p == "http://purl.org/dc/terms/isPartOf":
-                nodes[o]["type"] = "series"
-                nodes[o]["label"] = o.rstrip("/").split("/")[-1].replace("_", " ")
+    # Human-readable names for people and series (first value found wins,
+    # preferring foaf:name / rdfs:label / title over the Hungarian-order alternative).
+    rank = {"name": 0, "label": 1, "title": 2, "alternative": 3}
+    best = {}
+    for r in name_rows:
+        s, o = r["s"]["value"], r["o"]["value"]
+        k = rank.get(r["p"]["value"].rsplit("/", 1)[-1].rsplit("#", 1)[-1], 9)
+        if s in nodes and r["o"]["type"] != "uri" and (s not in best or k < best[s][0]):
+            best[s] = (k, o)
+    for s, (_, label) in best.items():
+        nodes[s]["label"] = label
 
-    print(f"Built {len(nodes)} nodes and {len(edges)} edges.")  # Debugging
-    return jsonify({
+    print(f"[graph] sample: {len(nodes)} nodes, {len(edges)} edges "
+          f"({len(seeds)} seeds, {len(siblings)} siblings) in {_time.time()-t0:.1f}s")
+    return {
         "nodes": list(nodes.values()),
         "edges": edges,
-        "truncated": truncated,
-        "note": (
-            f"Showing a sample of up to {GRAPH_DATA_LIMIT} triples out of a "
-            "much larger graph (see ENDPOINT_FACTS for full counts) — this "
-            "is not the complete graph."
-        ) if truncated else None,
-    })
+        "truncated": True,
+        "note": "Illustrative sample of the archive — not the complete graph.",
+    }
+
+
+def _get_graph_sample(force=False):
+    now = _time.time()
+    with _graph_lock:
+        if not force and _graph_cache["payload"] and now - _graph_cache["at"] < GRAPH_CACHE_TTL:
+            return _graph_cache["payload"]
+        payload = _build_graph_sample()
+        if payload and payload["nodes"]:
+            _graph_cache.update(at=now, payload=payload)   # never cache a failed build
+            _save_graph_cache()
+        return payload or _graph_cache["payload"]
+
+
+@app.route("/graph/data")
+@viz_only
+def graph_data():
+    payload = _get_graph_sample()
+    if not payload:
+        return jsonify({"nodes": [], "edges": [], "truncated": False,
+                        "note": "The archive endpoint did not respond."}), 200
+    return jsonify(payload)
+
+
+if ENABLE_VISUALIZATION:
+    # Build the sample in the background at start-up so the first visitor
+    # doesn't wait for it.
+    threading.Thread(target=_get_graph_sample, daemon=True).start()
 
 
 @app.route("/about")
@@ -1418,4 +1641,5 @@ def about():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5001)
+    app.run(debug=_env_bool("FLASK_DEBUG", False),
+            port=int(os.environ.get("PORT", "5001")))

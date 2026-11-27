@@ -9,6 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+<script>window.APP = { base: {{ request.script_root|tojson }}, vizEnabled: {{ viz_enabled|tojson }} };</script>
 {% block head %}{% endblock %}
 </head>
 <body class="{% block bodyclass %}{% endblock %}">
@@ -19,7 +20,7 @@
     </a>
     <nav class="site-nav">
         <a href="{{ url_for('index') }}" class="{{ 'active' if active == 'chat' else '' }}">Ask</a>
-        <a href="{{ url_for('graph') }}" class="{{ 'active' if active == 'graph' else '' }}">Explore graph</a>
+        {% if viz_enabled %}<a href="{{ url_for('graph') }}" class="{{ 'active' if active == 'graph' else '' }}">Explore graph</a>{% endif %}
         <a href="{{ url_for('about') }}" class="{{ 'active' if active == 'about' else '' }}">About</a>
     </nav>
 </header>

@@ -17,9 +17,16 @@ venv/
 *.db-shm
 *.db-wal
 
-# Environment secrets
+# Environment secrets (real values stay on the server only)
 .env
 .env.*
+*.env
+!*.env.example
+
+# App-generated files
+.flask_secret_key
+graph_sample_cache.json
+graph_sample_cache.json.tmp
 
 # IDE / OS
 .idea/
@@ -29,4 +36,3 @@ Thumbs.db
 
 # Logs
 *.log
-.flask_secret_key

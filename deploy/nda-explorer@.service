@@ -1,0 +1,15 @@
+# systemctl enable --now nda-explorer@vac nda-explorer@novac
+[Unit]
+Description=NDA Explorer (%i)
+After=network.target
+
+[Service]
+WorkingDirectory=/srv/nda-explorer
+EnvironmentFile=/srv/nda-explorer/deploy/%i.env
+# One worker: SqliteSaver + a shared sqlite connection. Use threads for concurrency.
+ExecStart=/srv/nda-explorer/venv/bin/gunicorn -w 1 --threads 8 --timeout 180 \
+          -b 127.0.0.1:${PORT} app:app
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

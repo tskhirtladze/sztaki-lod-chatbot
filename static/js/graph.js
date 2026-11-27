@@ -40,12 +40,17 @@ let selectedNode = null;
 let activeFilters = new Set(['work', 'person', 'sound', 'concept', 'series', 'other']);
 let searchTerm = '';
 let animFrame;
-let simRunning = true;
-let tickCount  = 0;
+// Simulated-annealing style cooling: `alpha` is the layout's "energy". Forces
+// are scaled by it and it decays every tick, so the graph settles and then
+// stays perfectly still. Interactions only add a *little* energy back.
+let alpha = 1;
+const ALPHA_DECAY = 0.985;
+const ALPHA_MIN   = 0.004;
+function reheat(a) { alpha = Math.max(alpha, a); }
 
 async function initGraph() {
     try {
-        const resp = await fetch('/graph/data');
+        const resp = await fetch((window.APP && window.APP.base || '') + '/graph/data');
         const data = await resp.json();
 
         const RAW_NODES = data.nodes;
@@ -70,11 +75,21 @@ async function initGraph() {
             .map(e => ({ ...e, source: nodeMap[e.s], target: nodeMap[e.t] }))
             .filter(e => e.source && e.target);
 
+        // Connection count per node. Used to keep hub nodes (e.g. dbo:Work,
+        // with hundreds of rdf:type links) from being yanked around by
+        // hundreds of full-strength springs, which made the simulation diverge.
+        nodes.forEach(n => { n.deg = 0; });
+        edges.forEach(e => { e.source.deg++; e.target.deg++; });
+
         document.getElementById('stat-nodes').textContent = nodes.length;
         document.getElementById('stat-edges').textContent = edges.length;
 
         buildNodeList();
         resize();
+        // Settle the layout off-screen while the loading overlay is still up,
+        // so the user sees a finished graph instead of nodes flying around.
+        settleLayout();
+        fitView();
         loop();
 
     } catch (err) {
@@ -93,13 +108,33 @@ async function initGraph() {
 
 
 // ── Force simulation ──────────────────────────────────
+function settleLayout() {
+    alpha = 1;
+    for (let i = 0; i < 400 && alpha >= ALPHA_MIN; i++) simulate();
+}
+
+// Centre the graph and zoom so every node is in view.
+function fitView() {
+    if (!nodes.length) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    nodes.forEach(n => {
+        x0 = Math.min(x0, n.x); x1 = Math.max(x1, n.x);
+        y0 = Math.min(y0, n.y); y1 = Math.max(y1, n.y);
+    });
+    const w = Math.max(1, x1 - x0) + 120, h = Math.max(1, y1 - y0) + 120;
+    scale   = Math.max(.2, Math.min(1.4, Math.min(canvas.width / w, canvas.height / h)));
+    offsetX = -((x0 + x1) / 2) * scale;
+    offsetY = -((y0 + y1) / 2) * scale;
+}
+
 function simulate() {
-    if (!simRunning) return;
+    if (alpha < ALPHA_MIN) return;
     const REPEL  = 3200;
     const SPRING = 0.04;
     const IDEAL  = 120;
     const DAMP   = 0.82;
     const GRAV   = 0.003;
+    const MAXV   = 40;
 
     // repulsion
     for (let i = 0; i < nodes.length; i++) {
@@ -107,7 +142,7 @@ function simulate() {
             const a = nodes[i], b = nodes[j];
             const dx = b.x - a.x, dy = b.y - a.y;
             const d2 = dx*dx + dy*dy + 1;
-            const f  = REPEL / d2;
+            const f  = alpha * REPEL / d2;
             const d  = Math.sqrt(d2);
             a.vx -= f * dx / d;  a.vy -= f * dy / d;
             b.vx += f * dx / d;  b.vy += f * dy / d;
@@ -118,20 +153,30 @@ function simulate() {
         const dx = e.target.x - e.source.x;
         const dy = e.target.y - e.source.y;
         const d  = Math.sqrt(dx*dx + dy*dy) || 1;
-        const f  = (d - IDEAL) * SPRING;
-        e.source.vx += f * dx / d;  e.source.vy += f * dy / d;
-        e.target.vx -= f * dx / d;  e.target.vy -= f * dy / d;
+        const f  = alpha * (d - IDEAL) * SPRING;
+        const ks = 1 / Math.max(1, e.source.deg);
+        const kt = 1 / Math.max(1, e.target.deg);
+        e.source.vx += ks * f * dx / d;  e.source.vy += ks * f * dy / d;
+        e.target.vx -= kt * f * dx / d;  e.target.vy -= kt * f * dy / d;
     });
     // gravity to centre
     nodes.forEach(n => {
-        n.vx -= n.x * GRAV;
-        n.vy -= n.y * GRAV;
+        n.vx -= alpha * n.x * GRAV;
+        n.vy -= alpha * n.y * GRAV;
         n.vx *= DAMP; n.vy *= DAMP;
-        n.x  += n.vx; n.y  += n.vy;
+        if (n === dragging) { n.vx = 0; n.vy = 0; return; }   // pinned to the cursor
+        // Safety net: cap speed and recover from any non-finite value so one
+        // bad number can never kill the render loop.
+        const sp = Math.hypot(n.vx, n.vy);
+        if (sp > MAXV) { n.vx *= MAXV / sp; n.vy *= MAXV / sp; }
+        n.x += n.vx; n.y += n.vy;
+        if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) {
+            n.x = (Math.random() - .5) * 400; n.y = (Math.random() - .5) * 400;
+            n.vx = 0; n.vy = 0;
+        }
     });
 
-    tickCount++;
-    if (tickCount > 400) simRunning = false;
+    alpha *= ALPHA_DECAY;
 }
 
 // ── Render ────────────────────────────────────────────
@@ -269,7 +314,7 @@ canvas.addEventListener('mousemove', e => {
         dragging.x = (cx - canvas.width/2  - offsetX) / scale - dragOffX;
         dragging.y = (cy - canvas.height/2 - offsetY) / scale - dragOffY;
         dragging.vx = 0; dragging.vy = 0;
-        simRunning = true; tickCount = 0;
+        reheat(0.12);   // gentle: neighbours follow, the rest stays put
         return;
     }
     if (isPanning) {
@@ -465,7 +510,6 @@ function buildNodeList() {
 function filterNodes() {
     searchTerm = document.getElementById('search-input').value.toLowerCase().trim();
     buildNodeList();
-    simRunning = true; tickCount = 0;
 }
 
 function toggleFilter(btn) {
@@ -479,7 +523,6 @@ function toggleFilter(btn) {
         btn.classList.add('active');
     }
     buildNodeList();
-    simRunning = true; tickCount = 0;
 }
 
 // ── Fullscreen ────────────────────────────────────────
@@ -516,18 +559,17 @@ function updateFullscreenUI() {
 // ── Camera ────────────────────────────────────────────
 function zoomBy(factor) {
     scale = Math.max(.2, Math.min(4, scale * factor));
-    simRunning = true;
 }
 
 function resetLayout() {
-    scale = 1; offsetX = 0; offsetY = 0;
-    simRunning = true; tickCount = 0;
-    // re-scatter
+    // re-scatter, settle off-screen, then show the finished layout
     nodes.forEach(n => {
         n.x = (Math.random() - .5) * 500;
         n.y = (Math.random() - .5) * 500;
         n.vx = 0; n.vy = 0;
     });
+    settleLayout();
+    fitView();
 }
 
 let expanded = false;
