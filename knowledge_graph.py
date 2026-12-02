@@ -250,6 +250,15 @@ NOT supported and will cause a 400 error:
                  alternative; last resort: regex() with the "i" flag
 - BIND()       → use the URI directly as the subject e.g. <http://...> dcterms:title ?title
 - SUBSTR()     → not supported
+- RAND() / ORDER BY RAND() → rejected by this endpoint (confirmed: 400 syntax error). For "random", "any" or
+                 "some" requests just use LIMIT with no ORDER BY — the order is already
+                 arbitrary. Never try to randomise in SPARQL.
+- VALUES { ... } → rejected by this endpoint (confirmed: 400). Use one query, or UNION, or FILTER(?x = <a> || ?x = <b>)
+- RANKINGS / COUNTS (GROUP BY ... ORDER BY DESC(count)): select and group by the entity URI
+                 ONLY (e.g. ?author) and the count. NEVER join foaf:name / rdfs:label /
+                 dcterms:title into the same query — Virtuoso fails with HTTP 500
+                 "SR319 Max row length exceeded". The application looks up the names of the
+                 returned URIs afterwards, so just return the URI and the count.
 - STR() inside FILTER is OK, e.g. FILTER(?type = dcmitype:Sound) works without STR()
 
 PREFERRED APPROACH — avoid regex() wherever an exact match or app-side filtering works:

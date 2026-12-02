@@ -13,6 +13,35 @@ const exportBtn   = document.getElementById('export-pdf-btn');
 
 let streaming = false;
 
+// Deployment config injected by base.html (prefix + feature flag)
+const APP_BASE   = (window.APP && window.APP.base) || '';
+const VIZ_ENABLED = !(window.APP && window.APP.vizEnabled === false);
+const url = path => APP_BASE + path;
+
+// ── Auto-scroll ─────────────────────────────────────────
+// The whole PAGE scrolls (the composer is position:fixed), not #chat-log, so
+// we scroll the window. Follow new content only while the reader is at the
+// bottom; if they scroll up to re-read, leave them alone until they send
+// another message or scroll back down.
+const composerEl = document.querySelector('.composer');
+let stickToBottom = true;
+const pageScroller = () => document.scrollingElement || document.documentElement;
+const nearBottom = () =>
+    pageScroller().scrollHeight - pageScroller().scrollTop - window.innerHeight < 120;
+window.addEventListener('scroll', () => { stickToBottom = nearBottom(); }, { passive: true });
+
+function syncComposerHeight() {
+    if (!composerEl) return;
+    document.documentElement.style.setProperty('--composer-h', composerEl.offsetHeight + 'px');
+}
+syncComposerHeight();
+if (window.ResizeObserver && composerEl) new ResizeObserver(syncComposerHeight).observe(composerEl);
+
+// Content can also grow after we scroll (images load, text reflows) — follow it.
+if (window.ResizeObserver) {
+    new ResizeObserver(() => { if (stickToBottom) scrollToBottom(); }).observe(chatLog);
+}
+
 // ── Textarea autosize ──────────────────────────────────
 function autosize() {
     chatInput.style.height = 'auto';
@@ -55,7 +84,7 @@ chatForm.addEventListener('submit', e => {
 resetBtn.addEventListener('click', async () => {
     if (streaming) return;
     try {
-        await fetch('/reset', { method: 'POST' });
+        await fetch(url('/reset'), { method: 'POST' });
     } catch (err) {
         console.error('Failed to reset conversation:', err);
     }
@@ -76,7 +105,7 @@ exportBtn.addEventListener('click', async () => {
     exportBtn.disabled = true;
     exportBtn.textContent = 'Preparing PDF…';
     try {
-        const resp = await fetch('/export/pdf');
+        const resp = await fetch(url('/export/pdf'));
         if (!resp.ok) {
             let msg = `Export failed (${resp.status})`;
             try { msg = (await resp.json()).error || msg; } catch (_) {}
@@ -202,7 +231,7 @@ function renderFinal(el, { response, sparql_query, viz }) {
     answerEl.style.display = '';
     answerEl.innerHTML = renderMarkdownish(response || 'No response generated.');
 
-    if (viz && viz.is_visual && viz.image) {
+    if (VIZ_ENABLED && viz && viz.is_visual && viz.image) {
         vizEl.style.display = '';
         vizEl.innerHTML = `
             <img class="chat-viz-image" src="${viz.image}" alt="${escapeHtml(viz.title || 'Chart')}">
@@ -241,8 +270,14 @@ function renderError(el, message) {
     scrollToBottom();
 }
 
-function scrollToBottom() {
-    chatLog.scrollTop = chatLog.scrollHeight;
+function scrollToBottom(force = false) {
+    if (force) stickToBottom = true;
+    if (!stickToBottom) return;
+    // Instant (not smooth): a smooth scroll fires intermediate scroll events
+    // that look like "user scrolled away" and would drop the follow state.
+    requestAnimationFrame(() => {
+        window.scrollTo(0, pageScroller().scrollHeight);
+    });
 }
 
 function escapeHtml(str) {
@@ -273,7 +308,7 @@ function appendAssistantMessageFinal(content, sparql_query, viz) {
 // /graph and back or reloading the page — we just need to ask for it.
 async function restoreHistory() {
     try {
-        const resp = await fetch('/history');
+        const resp = await fetch(url('/history'));
         if (!resp.ok) return;
         const data = await resp.json();
         const messages = data.messages || [];
@@ -299,13 +334,14 @@ async function sendMessage(text) {
     showChatLog();
     appendUserMessage(text);
     const assistantEl = appendAssistantMessage();
+    scrollToBottom(true);   // sending a message always jumps to the latest content
 
     streaming = true;
     sendBtn.disabled = true;
     exportBtn.disabled = true;
 
     try {
-        const resp = await fetch('/chat/stream', {
+        const resp = await fetch(url('/chat/stream'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ message: text }),
@@ -366,6 +402,7 @@ function handleSseEvent(rawEvent, assistantEl) {
 
     if (eventName === 'status') {
         setStatus(assistantEl, data.text || 'Working…');
+        scrollToBottom();
     } else if (eventName === 'done') {
         renderFinal(assistantEl, data);
     } else if (eventName === 'error') {

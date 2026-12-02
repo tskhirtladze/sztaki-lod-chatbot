@@ -40,8 +40,8 @@
             When you ask something, it's first checked against what this
             catalogue actually tracks. If it's in scope, it's turned into a
             query, run against the archive, and the results are summarised in
-            plain language - with a chart drawn automatically when the data
-            suits one. Nothing is answered from general knowledge; if the
+            plain language{% if viz_enabled %} - with a chart drawn automatically when the data
+            suits one{% endif %}. Nothing is answered from general knowledge; if the
             catalogue has no matching record, you're told that directly
             rather than given a guess.
         </p>

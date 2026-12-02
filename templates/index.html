@@ -7,6 +7,8 @@
         max-width: 780px;
         margin: 0 auto;
         width: 100%;
+        /* --composer-h is kept in sync with the fixed composer by chat.js */
+        padding-bottom: calc(var(--composer-h, 140px) + 16px);
     }
     .chat-message {
         display: flex;
@@ -210,7 +212,7 @@
         <div class="composer-footer">
             <span class="composer-hint">Answers are grounded in the archive's catalogue - it won't guess beyond what's recorded.</span>
             <div class="composer-actions">
-                <a href="{{ url_for('graph') }}">Explore as a graph</a>
+                {% if viz_enabled %}<a href="{{ url_for('graph') }}">Explore as a graph</a>{% endif %}
                 <button type="button" id="export-pdf-btn" title="Download this conversation, with its charts, as a PDF" disabled>Export as PDF</button>
                 <button type="button" id="reset-btn">New conversation</button>
             </div>
